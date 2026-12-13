@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arm Motion Monitor</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#e8ece9;--ink:#16262b;--mute:#5d6e72;--line:#c9d2d0;--track:#d5dcda;--hot:#e4572e;--on:#1f9d6b;--off:#a3b0ae}
+@media(prefers-color-scheme:dark){:root{--bg:#10191c;--ink:#e6eeed;--mute:#8da0a3;--line:#26373b;--track:#1f2d31;--hot:#ff7a50;--on:#3ddc97;--off:#4d5f62}}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{min-height:100vh;background:var(--bg);color:var(--ink);font-family:Sora,system-ui,sans-serif;display:flex;justify-content:center;padding:28px 20px}
+main{width:min(560px,100%)}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;font-size:14px}
+h1{font-size:15px;font-weight:600;margin:0}
+.pills{display:flex;gap:16px;color:var(--mute)}
+.pill i{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--off);margin-right:6px}
+.pill.ok i{background:var(--on)}
+#label{font-size:clamp(48px,15vw,92px);font-weight:800;line-height:1;letter-spacing:-.03em;margin:56px 0 10px;text-transform:capitalize;word-break:break-word}
+#label.idle{color:var(--mute)}
+#conf{color:var(--mute);font-size:15px;min-height:1.4em}
+#bars{margin:40px 0 28px}
+.row{display:grid;grid-template-columns:104px 1fr 46px;gap:12px;align-items:center;margin:14px 0;font-size:14px;color:var(--mute)}
+.row.top{color:var(--ink);font-weight:600}
+.track{height:12px;background:var(--track);border-radius:2px;overflow:hidden}
+.fill{height:100%;width:0;background:var(--off);transition:width .3s}
+.row.top .fill{background:var(--hot)}
+.pc{text-align:right}
+#stat{font-size:13px;color:var(--mute);border-top:1px solid var(--line);padding-top:14px}
+details{margin-top:18px;font-size:13px;color:var(--mute)}
+summary{cursor:pointer}
+form{display:flex;gap:8px;margin-top:10px}
+input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:4px;background:transparent;color:var(--ink);font:inherit}
+button{padding:9px 14px;border:0;border-radius:4px;background:var(--ink);color:var(--bg);font:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Arm motion monitor</h1>
+    <div class="pills">
+      <span class="pill" id="pBroker"><i></i>Broker</span>
+      <span class="pill" id="pDevice"><i></i>Device</span>
+    </div>
+  </header>
+
+  <div id="label" class="idle">Waiting</div>
+  <div id="conf">Connecting...</div>
+  <div id="bars"></div>
+  <div id="stat"></div>
+
+  <details id="settings">
+    <summary>Settings</summary>
+    <form id="form">
+      <input id="topic" aria-label="Topic" placeholder="Topic from your firmware (TOPIC_BASE)" autocomplete="off" spellcheck="false">
+      <button type="submit">Connect</button>
+    </form>
+  </details>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+const BROKER = "wss://broker.hivemq.com:8884/mqtt"; // same broker as the firmware's MQTT_HOST
+const $ = id => document.getElementById(id);
+let client = null, rows = [], fills = [], pcts = [], lastMsg = 0, deviceOnline = false;
+
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) {} return null; }
+function setPill(id, ok) { $(id).classList.toggle("ok", !!ok); }
+
+function buildBars(names) {
+  const box = $("bars");
+  box.textContent = "";
+  rows = []; fills = []; pcts = [];
+  names.forEach(n => {
+    const r = document.createElement("div"); r.className = "row";
+    const a = document.createElement("span"); a.textContent = n.replace(/_/g, " ");
+    const t = document.createElement("div"); t.className = "track";
+    const f = document.createElement("div"); f.className = "fill"; t.appendChild(f);
+    const p = document.createElement("span"); p.className = "pc"; p.textContent = "0%";
+    r.append(a, t, p); box.appendChild(r);
+    rows.push(r); fills.push(f); pcts.push(p);
+  });
+}
+
+function showPrediction(d) {
+  if (rows.length !== d.classes.length) buildBars(d.classes);
+  const unsure = d.label === "uncertain";
+  $("label").textContent = d.label.replace(/_/g, " ");
+  $("label").classList.toggle("idle", unsure);
+  $("conf").textContent = unsure ? "Not sure yet. Keep moving." : Math.round(d.conf * 100) + "% confidence";
+  d.probs.forEach((p, i) => {
+    fills[i].style.width = (p * 100) + "%";
+    pcts[i].textContent = Math.round(p * 100) + "%";
+    rows[i].classList.toggle("top", !unsure && i === d.idx);
+  });
+  $("stat").textContent = "Sensor " + d.hz.toFixed(1) + " Hz, inference " + d.ms + " ms, I2C errors " + d.err;
+}
+
+function connect(topic) {
+  if (client) client.end(true);
+  setPill("pBroker", false); setPill("pDevice", false);
+  client = mqtt.connect(BROKER, { reconnectPeriod: 2000, clientId: "web-" + Math.random().toString(16).slice(2, 10) });
+  client.on("connect", () => {
+    setPill("pBroker", true);
+    client.subscribe([topic + "/pred", topic + "/status"]);
+    $("conf").textContent = "Connected. Waiting for the device...";
+  });
+  client.on("close", () => setPill("pBroker", false));
+  client.on("message", (t, payload) => {
+    const text = payload.toString();
+    if (t.endsWith("/status")) { deviceOnline = text === "online"; setPill("pDevice", deviceOnline); return; }
+    try { showPrediction(JSON.parse(text)); lastMsg = Date.now(); setPill("pDevice", true); } catch (e) {}
+  });
+}
+
+setInterval(() => {
+  if (lastMsg && Date.now() - lastMsg > 4000) {
+    setPill("pDevice", false);
+    $("label").textContent = "No data"; $("label").classList.add("idle");
+    $("conf").textContent = "The device stopped sending. Check its power and WiFi.";
+    lastMsg = 0;
+  }
+}, 1000);
+
+$("form").addEventListener("submit", e => {
+  e.preventDefault();
+  const t = $("topic").value.trim();
+  if (!t) return;
+  store("topic", t); connect(t);
+});
+
+const topic = new URLSearchParams(location.search).get("t") || store("topic");
+if (topic) { $("topic").value = topic; connect(topic); }
+else { $("settings").open = true; $("conf").textContent = "Enter your topic below to start."; }
+</script>
+</body>
+</html>
